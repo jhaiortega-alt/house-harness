@@ -24,7 +24,9 @@ answers without calling a tool. That answer is the final message.
 import asyncio
 import json
 import os
+import random
 import re
+import time
 import types
 
 import openai
@@ -46,6 +48,23 @@ DIRECT_MCP_CHARS = 40_000
 MAX_TOOLS = 128
 # Seconds between retries once the SDK's own quick retries are exhausted.
 RETRY_WAITS = (5, 15, 30, 60, 120)
+# A quota refusal (a rate limit) is not fatal: the endpoint is asking the
+# driver to slow down, so the driver waits it out. Free-tier lanes cap
+# input tokens per minute (Google's free tier: 250k/min for the dev model);
+# the pacing governor in pace_input() keeps dispatched input under
+# INPUT_TPM_CAP so the refusal rarely happens, and complete() rides out
+# the ones that still slip through. Set HARNESS_INPUT_TPM_CAP to 0 to
+# disable pacing on a lane with no per-minute input cap.
+INPUT_TPM_CAP = int(os.environ.get("HARNESS_INPUT_TPM_CAP", "200000"))
+QUOTA_MAX_PAUSES = 30  # quota pauses one call tolerates before giving up
+QUOTA_WAIT_CAP = 300  # the longest single quota pause, seconds
+# How endpoints word a quota / rate-limit refusal, as opposed to a refusal
+# of the request itself (a bad key's 403 names no quota and stays fatal).
+QUOTA_ERROR = re.compile(
+    r"quota|rate.?limit|resource.?exhausted|too many requests", re.I
+)
+# Google's RetryInfo delay inside a quota error body: "retryDelay": "50s"
+RETRY_DELAY = re.compile(r"retryDelay\"?\s*:\s*\"?(\d+(?:\.\d+)?)s?")
 # How endpoints word an error saying the conversation no longer fits (xAI's:
 # "maximum prompt length is N but the request contains M tokens"). OpenAI's
 # error for too many tools ("'tools': array too long") does not match.
@@ -1411,10 +1430,105 @@ async def stream(session, state, messages, tool_choice, reserve, head=None):
   return reply
 
 
+def is_quota_error(exc):
+  """Returns `True` when `exc` is a rate-limit refusal, not a fatal error.
+
+  A 429 always qualifies. A 403 qualifies only when its payload names a
+  quota (the free tier answers an over-quota call with 403 and a
+  QuotaFailure body); a 403 without quota wording — a bad key, a
+  forbidden model — stays fatal.
+
+  Args:
+    exc: The `openai.APIStatusError` a model call failed with.
+
+  Returns:
+    Whether the call should be retried after a quota pause.
+  """
+  if exc.status_code == 429:
+    return True
+  if exc.status_code != 403:
+    return False
+  payload = " ".join(
+      str(part)
+      for part in (exc, getattr(exc, "message", ""), getattr(exc, "body", ""))
+  )
+  return bool(QUOTA_ERROR.search(payload))
+
+
+def quota_delay(exc):
+  """Returns the wait the endpoint asked for in a quota error, or `None`.
+
+  Reads Google's RetryInfo `retryDelay` from the error payload, then an
+  HTTP `Retry-After` header when the SDK kept the response.
+
+  Args:
+    exc: The `openai.APIStatusError` a model call failed with.
+
+  Returns:
+    The requested delay in seconds, or `None` when none was given.
+  """
+  match = RETRY_DELAY.search(str(exc))
+  if match:
+    return float(match.group(1))
+  headers = getattr(getattr(exc, "response", None), "headers", None) or {}
+  try:
+    return float(headers.get("retry-after"))
+  except (TypeError, ValueError):
+    return None
+
+
+async def pace_input(session, state, messages):
+  """Waits until dispatching `messages` fits the per-minute input budget.
+
+  A rolling 60-second window of estimated dispatched input tokens is
+  kept on `state` (`estimate_prompt_tokens`, the count the rest of the
+  harness uses; cache hits are charged in full, since a lane may count
+  them too). When the next call would breach INPUT_TPM_CAP the driver
+  sleeps until the oldest charge ages out of the window. A single call
+  larger than the cap, or a wait that would eat into the finish margin,
+  is dispatched anyway: the quota retry in complete() is the backstop
+  and the deadline is the law.
+
+  Args:
+    session: Active `taskbridge.Session` for the task.
+    state: The run state.
+    messages: The conversation about to be dispatched.
+  """
+  if INPUT_TPM_CAP <= 0:
+    return
+  charges = getattr(state, "tpm_charges", None)
+  if charges is None:
+    charges = state.tpm_charges = []
+  want = estimate_prompt_tokens(messages)
+  while True:
+    now = time.monotonic()
+    charges[:] = [(t, n) for t, n in charges if now - t < 60]
+    if want >= INPUT_TPM_CAP or (
+        sum(n for _, n in charges) + want <= INPUT_TPM_CAP
+    ):
+      charges.append((now, want))
+      return
+    wait = 60 - (now - charges[0][0]) + 0.1
+    left = session.time_left()
+    if left is not None and left - wait < state.finish_margin:
+      charges.append((now, want))
+      return
+    await session.log(
+        f"pacing: {want} input tokens would breach the"
+        f" {INPUT_TPM_CAP}/min budget; waiting {wait:.0f}s"
+    )
+    await asyncio.sleep(wait)
+
+
 async def complete(
     session, state, messages, tool_choice="auto", reserve=None, head=None
 ):
   """Streams one model completion with retries and context-limit recovery.
+
+  Before each dispatch, pace_input() holds the call until the rolling
+  per-minute input budget allows it. A rate-limit refusal (a 429, or a
+  403 whose payload names a quota) is waited out with the delay the
+  endpoint named, or a growing backoff, instead of failing the call.
 
   Stops streaming `reserve` seconds before the task deadline (the run's
   finish margin by default). Automatically adapts token limit parameters,
@@ -1443,7 +1557,10 @@ async def complete(
   """
   reserve = state.finish_margin if reserve is None else reserve
   waits = iter(RETRY_WAITS)
+  quota_pauses = 0
   while True:
+    await pace_input(session, state, messages)
+    quota = False
     try:
       reply = await stream(session, state, messages, tool_choice, reserve, head)
       if reply.finish is None:
@@ -1455,7 +1572,10 @@ async def complete(
           session, state, messages, str(exc)
       ):
         continue
-      if not (exc.status_code in (408, 409, 429) or exc.status_code >= 500):
+      quota = is_quota_error(exc)
+      if not (
+          quota or exc.status_code in (408, 409, 429) or exc.status_code >= 500
+      ):
         raise
       failure = exc
     except StreamBadRequest as exc:
@@ -1465,9 +1585,21 @@ async def complete(
     # a connection error, a timeout, or a stream that errored or ended early
     except (openai.APIError, StreamCut) as exc:
       failure = exc
-    wait = next(waits, None)
-    if wait is None:
-      raise failure
+    if quota:
+      # a rate limit is the endpoint asking for patience, not reporting a
+      # failure: wait out the delay it named (or a growing backoff),
+      # bounded by the same deadline discipline as any other wait
+      if quota_pauses >= QUOTA_MAX_PAUSES:
+        raise failure
+      quota_pauses += 1
+      wait = min(
+          max(quota_delay(failure) or 0, 30 * 2 ** min(quota_pauses, 4)),
+          QUOTA_WAIT_CAP,
+      ) + random.uniform(0, 5)
+    else:
+      wait = next(waits, None)
+      if wait is None:
+        raise failure
     left = session.time_left()
     if left is not None and left - wait < reserve:
       await session.log(
@@ -1475,9 +1607,15 @@ async def complete(
           f" {wait}s"
       )
       raise OutOfTime(str(failure)[:300]) from failure
-    await session.log(
-        f"model call failed ({str(failure)[:300]}); again in {wait}s"
-    )
+    if quota:
+      await session.log(
+          f"quota pause: waiting {wait:.0f}s (rate limit;"
+          f" pause {quota_pauses} for this call)"
+      )
+    else:
+      await session.log(
+          f"model call failed ({str(failure)[:300]}); again in {wait}s"
+      )
     await asyncio.sleep(wait)
 
 
