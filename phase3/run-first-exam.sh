@@ -219,7 +219,7 @@ PROBE="$(curl -s -X POST http://127.0.0.1:4000/v1/chat/completions \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer $MODEL_PROXY_KEY" \
   -d '{"model": "gemini-3.8-flash", "messages": [{"role": "user", "content": "Reply with the word OK."}], "max_tokens": 16}')"
-if printf '%s' "$PROBE" | grep -qi '"OK"'; then
+if printf '%s' "$PROBE" | grep -qiE '"OK[.!]?"'; then
   say "Practice brain: answered OK. The line is live, door to door."
 else
   say "The brain's test answer was not the expected OK. What came back:"
