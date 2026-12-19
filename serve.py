@@ -22,10 +22,12 @@ answers without calling a tool. That answer is the final message.
 """
 
 import asyncio
+import base64
 import json
 import os
 import random
 import re
+import shlex
 import time
 import types
 
@@ -41,6 +43,22 @@ EFFORT = os.environ.get("REASONING_EFFORT") or (
     "max" if any(m in MODEL.lower() for m in MAX_EFFORT_MODELS) else "high"
 )
 FINISH_MARGIN_SEC = 180  # time kept back at the end for the final summary
+# The finish gate (CASE2-DIAGNOSIS.md): the model may not finish on its own
+# summary. It first writes a contract file (deliverables + the task's
+# mechanically checkable requirements), and when it signals done — or the
+# deadline approaches — the harness makes it verify every contract item
+# with measured evidence and refuses to finish while an item is FAIL or
+# UNCHECKED and time remains beyond the finish margin. HARNESS_FINISH_GATE
+# set to 0/false/no/off disables the gate.
+FINISH_GATE = os.environ.get(
+    "HARNESS_FINISH_GATE", "1"
+).strip().lower() not in ("0", "false", "no", "off")
+MAX_GATE_LOOPS = 2  # verification loop-backs one run tolerates
+# seconds left at which a run that has not verified yet is sent to verify
+GATE_TRIGGER_SEC = int(os.environ.get("HARNESS_GATE_TRIGGER_SEC", "900"))
+# per-script timeout of the harness-side deliverable smoke test
+SMOKE_TIMEOUT_SEC = int(os.environ.get("HARNESS_SMOKE_TIMEOUT_SEC", "30"))
+CONTRACT_NAME = "harness_contract.md"  # written by the model in the workdir
 RESULT_CHARS = 20_000  # a longer tool result loses its middle
 # MCP tools are offered as functions up to this many characters of JSON in all
 DIRECT_MCP_CHARS = 40_000
@@ -157,6 +175,23 @@ to run it.
 SUMMARY_PROMPT = """The conversation is getting long, so the earlier turns will be removed. Write notes that let you \
 continue without them: what the task requires, what you found in the files, every file you created or changed (with \
 its path and state), the numbers and decisions so far, and what remains to do. Be specific."""
+
+GATE_CONTRACT = """
+
+FINISH GATE (harness-enforced): before you start the real work, write a contract file at {contract_path} in \
+exactly this line format:
+DELIVERABLE: <the path of one deliverable, exactly as the task names it>
+CHECK: <short-id> :: <one mechanically checkable requirement, quoted from the task instruction>
+One DELIVERABLE line per deliverable and one CHECK line per requirement that can be checked mechanically \
+(connectivity, coverage, counts, limits, formats, locations). Quote the requirement; do not paraphrase away \
+its numbers. Keep the file current if your plan changes.
+You will not be allowed to finish on your summary alone. When you signal done, the harness will make you \
+verify: run a real check (code, not eyeballing) against the output you actually produced for EVERY check, \
+then report one line per check:
+GATE-RESULT: <short-id> :: PASS :: <the measured evidence: numbers or command output>
+Use FAIL when the measurement fails the requirement, UNCHECKED when you did not measure it. A check you did \
+not actually run is UNCHECKED, never PASS. If any check is FAIL or UNCHECKED and time remains, the harness \
+sends you back to fix it."""
 
 
 def tool(name, description, **params):
@@ -1656,6 +1691,397 @@ async def finish(session, state, messages, why):
   return text or session.final_message
 
 
+# A verification report line: GATE-RESULT: <id> :: PASS :: <evidence>
+GATE_RESULT = re.compile(
+    r"GATE-RESULT:\s*([^:\s]+)\s*::\s*(PASS|FAIL|UNCHECKED)", re.I
+)
+
+
+def parse_contract(text):
+  """Parses the model's contract file into deliverables and checks.
+
+  Line format (see GATE_CONTRACT): `DELIVERABLE: <path>` and
+  `CHECK: <id> :: <requirement>`. A CHECK line without `::` takes its
+  first word as the id.
+
+  Args:
+    text: The contract file's contents.
+
+  Returns:
+    {"deliverables": [path, ...], "checks": [{"id", "text"}, ...]}.
+  """
+  deliverables, checks = [], []
+  for line in text.splitlines():
+    line = line.strip()
+    if line.startswith("DELIVERABLE:"):
+      path = line[len("DELIVERABLE:") :].strip()
+      if path:
+        deliverables.append(path)
+    elif line.startswith("CHECK:"):
+      rest = line[len("CHECK:") :].strip()
+      if "::" in rest:
+        cid, req = (part.strip() for part in rest.split("::", 1))
+      else:
+        words = rest.split(None, 1)
+        cid, req = (words[0] if words else "?"), rest
+      if cid:
+        checks.append({"id": cid, "text": req})
+  return {"deliverables": deliverables, "checks": checks}
+
+
+def parse_gate_results(text, check_ids):
+  """Scores a verification report against the contract's check ids.
+
+  A check the report does not mention counts as UNCHECKED: silence is
+  not evidence (Case #2's lesson).
+
+  Args:
+    text: The model's verification reply.
+    check_ids: The contract's check ids, in order.
+
+  Returns:
+    A mapping of each check id to PASS, FAIL, or UNCHECKED.
+  """
+  found = {}
+  for match in GATE_RESULT.finditer(text or ""):
+    found[match.group(1).lower()] = match.group(2).upper()
+  return {cid: found.get(cid.lower(), "UNCHECKED") for cid in check_ids}
+
+
+def gate_decision(statuses, extra_gaps, loops_used, time_left, finish_margin):
+  """The finish gate's verdict, as a pure function.
+
+  Args:
+    statuses: Mapping of contract check id to PASS / FAIL / UNCHECKED.
+    extra_gaps: Gap strings not tied to a check id (smoke-test failures,
+      a missing contract).
+    loops_used: Verification loop-backs already spent.
+    time_left: Seconds before the task deadline, or `None` if unlimited.
+    finish_margin: Seconds kept back for the final summary.
+
+  Returns:
+    A pair `(allow_finish, gaps)`: finishing is refused only while some
+    item lacks passing evidence, loop-backs remain, and time remains
+    beyond the finish margin — the deadline always wins.
+  """
+  gaps = [cid for cid, s in statuses.items() if s != "PASS"] + list(extra_gaps)
+  if not gaps:
+    return True, []
+  if loops_used >= MAX_GATE_LOOPS:
+    return True, gaps
+  if time_left is not None and time_left <= finish_margin:
+    return True, gaps
+  return False, gaps
+
+
+# The harness's own deliverable checker, run inside the task container by
+# smoke_test(). For each path it prints one JSON row: whether the file
+# exists, and for a Python script (unless --no-exec) whether a plain
+# subprocess run of it exits 0 within --timeout seconds.
+SMOKE_CHECK_PY = """
+import json
+import os
+import subprocess
+import sys
+
+
+def main(argv):
+  timeout, execute, paths = 30.0, True, []
+  i = 0
+  while i < len(argv):
+    if argv[i] == "--timeout" and i + 1 < len(argv):
+      timeout = float(argv[i + 1])
+      i += 2
+    elif argv[i] == "--no-exec":
+      execute = False
+      i += 1
+    else:
+      paths.append(argv[i])
+      i += 1
+  for path in paths:
+    row = {"path": path, "exists": os.path.isfile(path), "ran": None,
+           "ok": False, "detail": ""}
+    if not row["exists"]:
+      row["detail"] = "missing"
+    elif not path.endswith(".py") or not execute:
+      row["ok"] = True
+      row["detail"] = "exists"
+    else:
+      try:
+        done = subprocess.run(
+            [sys.executable, path],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout,
+        )
+        row["ran"] = True
+        row["ok"] = done.returncode == 0
+        if done.returncode == 0:
+          row["detail"] = "exit 0"
+        else:
+          tail = done.stderr.decode("utf-8", "replace").strip()[-300:]
+          row["detail"] = f"exit {done.returncode}: {tail}"
+      except subprocess.TimeoutExpired:
+        row["ran"] = True
+        row["detail"] = f"timed out after {timeout:g}s"
+      except Exception as exc:
+        row["detail"] = f"{type(exc).__name__}: {exc}"
+    print(json.dumps(row), flush=True)
+
+
+main(sys.argv[1:])
+"""
+
+
+async def smoke_test(session, deliverables, execute=True):
+  """Runs the harness's own deliverable check inside the task container.
+
+  SMOKE_CHECK_PY is harness code, dispatched through `session.exec`
+  directly — not through the model — so its verdicts are independent of
+  the model's claims.
+
+  Args:
+    session: Active `taskbridge.Session` connected to the task container.
+    deliverables: The contract's deliverable paths.
+    execute: Whether to run Python deliverables (False: existence only).
+
+  Returns:
+    One row per deliverable: {"path", "exists", "ran", "ok", "detail"}.
+  """
+  if not deliverables:
+    return []
+  encoded = base64.b64encode(SMOKE_CHECK_PY.encode()).decode()
+  flags = f"--timeout {SMOKE_TIMEOUT_SEC}" + ("" if execute else " --no-exec")
+  paths = " ".join(shlex.quote(p) for p in deliverables)
+  command = (
+      f"printf %s {shlex.quote(encoded)} | base64 -d"
+      " > /tmp/.harness_smoke.py"
+      f" && python3 /tmp/.harness_smoke.py {flags} {paths}"
+      "; rm -f /tmp/.harness_smoke.py"
+  )
+  budget = 60 + ((SMOKE_TIMEOUT_SEC + 5) * len(deliverables) if execute else 0)
+  result = await session.exec(command, timeout_sec=min(600, budget))
+  rows = []
+  for line in (result.get("output") or "").splitlines():
+    try:
+      row = json.loads(line)
+    except ValueError:
+      continue
+    if isinstance(row, dict) and "path" in row:
+      rows.append(row)
+  return rows
+
+
+def smoke_failures(rows):
+  """Formats the failing rows of a smoke test as gap strings.
+
+  Args:
+    rows: Rows returned by `smoke_test`.
+
+  Returns:
+    One gap string per deliverable that is missing or ran with an error.
+  """
+  return [
+      f"deliverable {row['path']}:"
+      f" {row.get('detail') or 'failed the smoke test'}"
+      for row in rows
+      if not row.get("ok")
+  ]
+
+
+async def gate_contract(session, state):
+  """Loads and caches the model's contract file from the task container.
+
+  Args:
+    session: Active `taskbridge.Session` connected to the task container.
+    state: The run state (`gate_contract`, `gate_contract_path`).
+
+  Returns:
+    The parsed contract, or `None` when the file is missing or holds
+    neither DELIVERABLE nor CHECK lines.
+  """
+  if state.gate_contract is not None:
+    return state.gate_contract
+  try:
+    raw = await session.read_file(state.gate_contract_path)
+  except taskbridge.TaskError:
+    return None
+  parsed = parse_contract(raw.decode("utf-8", "replace"))
+  if parsed["deliverables"] or parsed["checks"]:
+    state.gate_contract = parsed
+    return parsed
+  return None
+
+
+async def gate_begin(session, state, messages, why):
+  """Appends the verification demand; the next answer is scored as a report.
+
+  Used when the model signals done and when the deadline trigger fires:
+  either way the model must run real checks against its own output and
+  answer with GATE-RESULT lines.
+
+  Args:
+    session: Active `taskbridge.Session` connected to the task container.
+    state: The run state, updated in place (`gate_expecting`).
+    messages: The conversation, with the demand appended.
+    why: Short reason phrase for the demand ("you signalled done", ...).
+  """
+  state.gate_expecting = True
+  contract = await gate_contract(session, state)
+  left = session.time_left()
+  when = "" if left is None else f" About {int(left // 60)} minutes remain."
+  if contract and contract["checks"]:
+    listing = "\n".join(
+        f"- {c['id']}: {c['text']}" for c in contract["checks"]
+    )
+    body = f"Contract checks:\n{listing}\n"
+  elif contract:
+    body = (
+        "Your contract lists deliverables but no CHECK lines; add one"
+        " CHECK line per mechanically checkable requirement first, then"
+        " verify against it.\n"
+    )
+  else:
+    body = (
+        f"No contract file was found at {state.gate_contract_path}. Write"
+        " it first (DELIVERABLE: and CHECK: lines, the requirements"
+        " quoted from the task), then verify against it.\n"
+    )
+  messages.append({
+      "role": "user",
+      "content": (
+          f"FINISH GATE ({why}): you may not finish on a summary"
+          f" alone.{when}\n"
+          + body
+          + "For EACH check, run a real check now against the output you"
+          " actually produced — write and run a checker script where a"
+          " requirement is measurable — then reply WITHOUT tool calls,"
+          " one line per check:\n"
+          "GATE-RESULT: <id> :: PASS :: <measured evidence: numbers or"
+          " command output>\n"
+          "Use FAIL when the measurement fails the requirement and"
+          " UNCHECKED when you did not measure it. Evidence is numbers or"
+          " output, not adjectives: that a file exists, runs, or"
+          " validates is not evidence that a requirement holds."
+      ),
+  })
+  await session.log("finish gate: verification demanded")
+
+
+async def gate_may_finish(session, state, messages, reply_text):
+  """Decides whether a no-tool-call answer may end the run.
+
+  The first done signal earns a verification demand; the answer to that
+  demand is scored as a verification report against the contract plus
+  the harness's own smoke test, and `gate_decision` rules. When the run
+  must go on, the specific gaps are appended to `messages`.
+
+  Args:
+    session: Active `taskbridge.Session` connected to the task container.
+    state: The run state, updated in place.
+    messages: The conversation, extended when the run must continue.
+    reply_text: The model's answer text (a report, if one was demanded).
+
+  Returns:
+    `True` if the run may finish now, else `False`.
+  """
+  if not state.gate_enabled or state.gate_verified:
+    return True
+  left = session.time_left()
+  time_remains = left is None or left > state.finish_margin
+  if not state.gate_expecting:
+    if not time_remains or state.gate_loops >= MAX_GATE_LOOPS:
+      await session.log(
+          "finish gate: finishing unverified (deadline or loop cap)"
+      )
+      return True
+    await gate_begin(session, state, messages, "you signalled done")
+    return False
+  # This answer is a verification report: score it against the contract.
+  contract = await gate_contract(session, state)
+  extra_gaps = []
+  if contract is None:
+    statuses = {}
+    extra_gaps.append(
+        f"the contract file {state.gate_contract_path} is missing or"
+        " holds no DELIVERABLE or CHECK lines"
+    )
+  else:
+    statuses = parse_gate_results(
+        reply_text, [c["id"] for c in contract["checks"]]
+    )
+    try:
+      extra_gaps = smoke_failures(
+          await smoke_test(session, contract["deliverables"])
+      )
+    except (taskbridge.TaskError, RuntimeError) as exc:
+      # a broken smoke test must not wedge the run; the model's own
+      # measured checks still gate it
+      await session.log(f"finish gate: smoke test unavailable ({exc})")
+  allow, gaps = gate_decision(
+      statuses, extra_gaps, state.gate_loops, left, state.finish_margin
+  )
+  if allow:
+    state.gate_verified = not gaps
+    if gaps:
+      await session.log(
+          "finish gate: finishing with unproven items (deadline or loop"
+          f" cap): {gaps}"
+      )
+    else:
+      await session.log("finish gate: all contract items verified")
+    return True
+  state.gate_loops += 1
+  texts = {c["id"]: c["text"] for c in contract["checks"]} if contract else {}
+  lines = [
+      f"- {g} ({statuses[g]}): {texts[g]}" if g in texts else f"- {g}"
+      for g in gaps
+  ]
+  messages.append({
+      "role": "user",
+      "content": (
+          "FINISH GATE — not finished yet. These items have no passing"
+          " measured evidence:\n"
+          + "\n".join(lines)
+          + "\nFix the work, then re-verify EVERY check (not only these)"
+          " and reply without tool calls with fresh GATE-RESULT lines"
+          " for all of them."
+      ),
+  })
+  await session.log(
+      f"finish gate: loop-back {state.gate_loops}/{MAX_GATE_LOOPS}: {gaps}"
+  )
+  return False
+
+
+async def gate_finish_smoke(session, state):
+  """Logs an existence-only smoke test on the hard finish paths.
+
+  Runs when time has run out (the `finish()` paths): too late to loop
+  back, but the harness still records — independently of the model —
+  whether the declared deliverables exist. Never raises.
+
+  Args:
+    session: Active `taskbridge.Session` connected to the task container.
+    state: The run state.
+  """
+  if not state.gate_enabled:
+    return
+  try:
+    contract = await gate_contract(session, state)
+    if not contract:
+      await session.log("finish gate: no contract file at finish")
+      return
+    rows = await smoke_test(session, contract["deliverables"], execute=False)
+    for row in rows:
+      await session.log(
+          f"finish gate smoke: {row['path']}: {row.get('detail')}"
+      )
+  except (taskbridge.TaskError, RuntimeError, ValueError) as exc:
+    await session.log(f"finish gate: final smoke test unavailable ({exc})")
+
+
 async def solve(session):
   """Runs the tool-calling loop on `session` until completion.
 
@@ -1685,12 +2111,30 @@ async def solve(session):
           else min(FINISH_MARGIN_SEC, max(left, 0) / 4)
       ),
       tools=tools,
+      # finish gate state (see gate_may_finish)
+      gate_enabled=FINISH_GATE,
+      gate_contract=None,
+      gate_contract_path=(
+          session.workdir.rstrip("/") + "/" + CONTRACT_NAME
+      ),
+      gate_expecting=False,
+      gate_verified=False,
+      gate_forced=False,
+      gate_loops=0,
+      gate_trigger=GATE_TRIGGER_SEC,
   )
+  if left is not None:
+    # on a short task the trigger must still leave room beyond the
+    # finish margin for a verification round
+    state.gate_trigger = min(
+        GATE_TRIGGER_SEC,
+        state.finish_margin + max(60.0, left / 6),
+    )
+  system = SYSTEM.format(workdir=session.workdir, mcp=mcp_text)
+  if state.gate_enabled:
+    system += GATE_CONTRACT.format(contract_path=state.gate_contract_path)
   messages = [
-      {
-          "role": "system",
-          "content": SYSTEM.format(workdir=session.workdir, mcp=mcp_text),
-      },
+      {"role": "system", "content": system},
       {"role": "user", "content": session.instruction},
   ]
   # head: the text of an answer cut off at the output limit
@@ -1698,10 +2142,24 @@ async def solve(session):
   while True:
     left = session.time_left()
     if left is not None and left < state.finish_margin:
+      await gate_finish_smoke(session, state)
       return await finish(session, state, messages, "Time is almost up.")
+    if (
+        state.gate_enabled
+        and not state.gate_verified
+        and not state.gate_expecting
+        and not state.gate_forced
+        and left is not None
+        and left < state.gate_trigger
+    ):
+      # the deadline approaches and nothing has been verified yet: send
+      # the model to verify now, while a loop-back is still possible
+      state.gate_forced = True
+      await gate_begin(session, state, messages, "time is running short")
     try:
       reply = await complete(session, state, messages, head=head)
     except CutOff:
+      await gate_finish_smoke(session, state)
       return await finish(session, state, messages, "Time is almost up.")
     arguments = [parse_arguments(call) for call in reply.calls.values()]
     if reply.text or reply.calls:
@@ -1728,7 +2186,10 @@ async def solve(session):
         })
         continue
       if visible(reply.text) or nudges >= MAX_NUDGES:
-        return text or session.final_message
+        if await gate_may_finish(session, state, messages, text):
+          return text or session.final_message
+        nudges = 0  # the gate sent the model back to work
+        continue
       nudges += 1  # only consecutive empty turns end the run
       messages.append({
           "role": "user",
