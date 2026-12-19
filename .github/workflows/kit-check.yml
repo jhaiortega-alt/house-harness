@@ -1,14 +1,16 @@
 # Runs the PLE submission kit against this entry on a GitHub-hosted runner
 # (real Docker daemon, public-repo lane). Triggered manually.
 #
-# Honest scope: `kit check`'s model stages need MODEL_PROXY_URL and
-# MODEL_PROXY_KEY for a model proxy serving the google-cloud sponsored
-# models (kit/model_proxy, backed by Vertex AI in a GCP project of our
-# own). We do not hold that credential, so this workflow runs every stage
-# that is runnable without it (validate, build, artifacts review, and
-# `kit check` itself, which passes submission.yaml and then stops at the
-# model-settings stage with the exact missing input) and uploads all
-# output as an artifact.
+# Model stages: `kit check` reaches google-cloud models through a model
+# proxy (MODEL_PROXY_URL + MODEL_PROXY_KEY). This workflow starts the kit's
+# own recipe (LiteLLM, pinned as in kit/model_proxy/start.sh) inside the
+# job, but with a dev-only config: the requested model name
+# `gemini-3.8-flash` is aliased to Google AI Studio's `gemini/gemini-2.5-flash`,
+# served by the repo's GEMINI_API_KEY secret (free tier). Local dev may use
+# any model per the competition rules; submission.yaml still declares
+# google-cloud/gemini-3.8-flash for Stage 2, where the organizers serve
+# the real model. MODEL_PROXY_KEY is a per-run random string generated in
+# the job; it is never a real credential and never committed.
 name: kit-check
 
 on:
@@ -43,6 +45,52 @@ jobs:
       - name: Clone the PLE kit (google-research/ple)
         run: git clone --depth 1 https://github.com/google-research/ple.git "$RUNNER_TEMP/ple-kit"
 
+      - name: Write the dev LiteLLM proxy config
+        run: |
+          cat > "$RUNNER_TEMP/litellm-config.yaml" <<'EOF'
+          model_list:
+            - model_name: gemini-3.8-flash
+              litellm_params:
+                model: gemini/gemini-2.5-flash
+                api_key: os.environ/GEMINI_API_KEY
+          litellm_settings:
+            drop_params: true
+            num_retries: 3
+            request_timeout: 1800
+          general_settings:
+            master_key: os.environ/MODEL_PROXY_KEY
+          EOF
+          echo "MODEL_PROXY_KEY=$(openssl rand -hex 24)" >> "$GITHUB_ENV"
+          echo "MODEL_PROXY_URL=http://127.0.0.1:4000" >> "$GITHUB_ENV"
+
+      - name: Start the LiteLLM proxy and wait for health
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          cd "$RUNNER_TEMP/ple-kit"
+          nohup uv run --no-project --python 3.11 --with 'litellm[proxy,google]==1.90.0' litellm \
+            --config "$RUNNER_TEMP/litellm-config.yaml" --host 0.0.0.0 --port 4000 \
+            > "$RUNNER_TEMP/reports/litellm.log" 2>&1 &
+          echo "proxy starting (pid $!)"
+          for i in $(seq 1 60); do
+            if curl -sf http://127.0.0.1:4000/health/liveliness > /dev/null; then
+              echo "proxy healthy after ~$((i * 5)) s"
+              break
+            fi
+            if [ "$i" = 60 ]; then
+              echo "::error::proxy did not become healthy in 300 s"
+              tail -50 "$RUNNER_TEMP/reports/litellm.log"
+              exit 1
+            fi
+            sleep 5
+          done
+          echo "--- direct alias probe (model name the kit will request) ---"
+          curl -s -X POST http://127.0.0.1:4000/v1/chat/completions \
+            -H "Content-Type: application/json" \
+            -H "Authorization: Bearer $MODEL_PROXY_KEY" \
+            -d '{"model": "gemini-3.8-flash", "messages": [{"role": "user", "content": "Reply with the word OK."}], "max_tokens": 16}' \
+            | tee "$RUNNER_TEMP/reports/proxy-probe.json"
+
       - name: kit validate (submission.yaml stage)
         continue-on-error: true
         run: |
@@ -61,7 +109,7 @@ jobs:
           cd "$RUNNER_TEMP/ple-kit"
           uv run python -m kit artifacts "$GITHUB_WORKSPACE" 2>&1 | tee "$RUNNER_TEMP/reports/artifacts.log"
 
-      - name: kit check (full; stops at the model-settings stage without a proxy)
+      - name: kit check (full, through the in-job LiteLLM proxy)
         continue-on-error: true
         run: |
           cd "$RUNNER_TEMP/ple-kit"
