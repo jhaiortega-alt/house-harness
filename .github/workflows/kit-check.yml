@@ -5,7 +5,7 @@
 # proxy (MODEL_PROXY_URL + MODEL_PROXY_KEY). This workflow starts the kit's
 # own recipe (LiteLLM, pinned as in kit/model_proxy/start.sh) inside the
 # job, but with a dev-only config: the requested model name
-# `gemini-3.8-flash` is aliased to Google AI Studio's `gemini/gemini-2.5-flash`,
+# `gemini-3.8-flash` is aliased to Google AI Studio's `gemini/gemini-3.5-flash-lite`,
 # served by the repo's GEMINI_API_KEY secret (free tier). Local dev may use
 # any model per the competition rules; submission.yaml still declares
 # google-cloud/gemini-3.8-flash for Stage 2, where the organizers serve
@@ -25,6 +25,8 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Disk gate (fail fast under 40 GB free)
         run: |
@@ -51,7 +53,7 @@ jobs:
           model_list:
             - model_name: gemini-3.8-flash
               litellm_params:
-                model: gemini/gemini-2.5-flash
+                model: gemini/gemini-3.5-flash-lite
                 api_key: os.environ/GEMINI_API_KEY
           litellm_settings:
             drop_params: true
