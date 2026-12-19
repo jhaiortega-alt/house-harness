@@ -1,0 +1,37 @@
+name: ferry-keys
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ferry:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Write keys file (values never printed)
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          set +x
+          umask 077
+          printf 'GEMINI_API_KEY=%s\nHF_TOKEN=%s\n' "$GEMINI_API_KEY" "$HF_TOKEN" > keys.env
+
+      - name: Install ferry key
+        env:
+          FERRY_SSH_KEY: ${{ secrets.FERRY_SSH_KEY }}
+        run: |
+          set +x
+          mkdir -p ~/.ssh
+          printf '%s\n' "$FERRY_SSH_KEY" > ~/.ssh/ferry_key
+          chmod 600 ~/.ssh/ferry_key
+          ssh-keyscan -H 20.119.54.130 >> ~/.ssh/known_hosts 2>/dev/null
+
+      - name: Deliver keys file to the exam room
+        run: |
+          set +x
+          scp -i ~/.ssh/ferry_key keys.env azureuser@20.119.54.130:.ple-keys
+
+      - name: Lock down and prove (metadata only, never contents)
+        run: |
+          set +x
+          ssh -i ~/.ssh/ferry_key azureuser@20.119.54.130 "chmod 600 ~/.ple-keys && stat -c '%a %s' ~/.ple-keys && wc -l < ~/.ple-keys"
