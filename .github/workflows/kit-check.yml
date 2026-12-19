@@ -1,0 +1,83 @@
+# Runs the PLE submission kit against this entry on a GitHub-hosted runner
+# (real Docker daemon, public-repo lane). Triggered manually.
+#
+# Honest scope: `kit check`'s model stages need MODEL_PROXY_URL and
+# MODEL_PROXY_KEY for a model proxy serving the google-cloud sponsored
+# models (kit/model_proxy, backed by Vertex AI in a GCP project of our
+# own). We do not hold that credential, so this workflow runs every stage
+# that is runnable without it (validate, build, artifacts review, and
+# `kit check` itself, which passes submission.yaml and then stops at the
+# model-settings stage with the exact missing input) and uploads all
+# output as an artifact.
+name: kit-check
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  kit-check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Disk gate (fail fast under 40 GB free)
+        run: |
+          df -h
+          free=$(df -BG --output=avail "$GITHUB_WORKSPACE" | tail -1 | tr -dc '0-9')
+          echo "free disk on this runner: ${free} GB"
+          if [ "$free" -lt 40 ]; then
+            echo "::error::only ${free} GB free (< 40 GB): landed on a small-disk runner, re-run the workflow"
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/reports"
+
+      - name: Install uv
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Clone the PLE kit (google-research/ple)
+        run: git clone --depth 1 https://github.com/google-research/ple.git "$RUNNER_TEMP/ple-kit"
+
+      - name: kit validate (submission.yaml stage)
+        continue-on-error: true
+        run: |
+          cd "$RUNNER_TEMP/ple-kit"
+          uv run python -m kit validate "$GITHUB_WORKSPACE" 2>&1 | tee "$RUNNER_TEMP/reports/validate.log"
+
+      - name: kit build (staging + Docker build; needs no model credential)
+        continue-on-error: true
+        run: |
+          cd "$RUNNER_TEMP/ple-kit"
+          uv run python -m kit build "$GITHUB_WORKSPACE" 2>&1 | tee "$RUNNER_TEMP/reports/build.log"
+
+      - name: kit artifacts (artifacts stage review)
+        continue-on-error: true
+        run: |
+          cd "$RUNNER_TEMP/ple-kit"
+          uv run python -m kit artifacts "$GITHUB_WORKSPACE" 2>&1 | tee "$RUNNER_TEMP/reports/artifacts.log"
+
+      - name: kit check (full; stops at the model-settings stage without a proxy)
+        continue-on-error: true
+        run: |
+          cd "$RUNNER_TEMP/ple-kit"
+          uv run python -m kit check "$GITHUB_WORKSPACE" 2>&1 | tee "$RUNNER_TEMP/reports/check.log"
+
+      - name: Collect kit cache logs
+        if: always()
+        run: |
+          mkdir -p "$RUNNER_TEMP/reports/plebench-cache"
+          cp -r ~/.cache/plebench/. "$RUNNER_TEMP/reports/plebench-cache/" 2>/dev/null || true
+          find "$RUNNER_TEMP/reports" -type f | sort
+
+      - name: Upload kit check report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kit-check-report
+          path: ${{ runner.temp }}/reports
+          if-no-files-found: warn
